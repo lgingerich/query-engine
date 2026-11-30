@@ -62,7 +62,7 @@ impl Session {
         // 1. parse query
         let query = parse(sql)?;
         println!("query={query:#?}");
-        println!("session tables={:#?}", self.tables);
+        // println!("session_tables={:#?}", self.tables);
 
         // 2. bind query
 

@@ -4,7 +4,7 @@ use thiserror::Error;
 
 pub use crate::bind::errors::BindError;
 pub use crate::parquet::errors::ParquetFileError;
-use crate::plan::errors::PlanError;
+pub use crate::plan::errors::PlanError;
 pub use crate::query::errors::QueryError;
 
 /// Any error the engine can return.

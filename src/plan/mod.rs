@@ -58,14 +58,15 @@ pub(crate) struct RowRange {
 }
 
 pub(crate) fn plan(bound_query: BoundQuery, source: &ParquetSource) -> Result<ScanPlan, PlanError> {
-    // Get column indexes from `BoundFilter` then combine with projection column indexes into `read_columns`
-    let filter_columns: Vec<_> = bound_query
-        .filters
-        .iter()
-        .map(|filter| filter.column)
-        .collect();
-    let mut read_columns = bound_query.projection.clone();
-    for &column in &filter_columns {
+    let mut read_columns = Vec::with_capacity(bound_query.filters.len() + bound_query.projection.len());
+    // Put column indexes from predicate (row) filters into `read_columns` before projection (column) filters
+    // Projection pushdown can only throw away columns after predicate pushdown so we want to do predicate filtering first
+    for filter in &bound_query.filters {
+        if !read_columns.contains(&filter.column) {
+            read_columns.push(filter.column);
+        }
+    }
+    for &column in &bound_query.projection {
         if !read_columns.contains(&column) {
             read_columns.push(column);
         }

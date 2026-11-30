@@ -34,6 +34,11 @@ High-level architecture/flow
 Various Notes
 - Projection = column pruning
 - Filtering = row pruning
+
+- Footer row group stats:
+    - No Overlap -> Throw away row group immediately
+    - Fully Contained -> Skip filter evaluation
+    - Partial Overlap -> Push filters into data pages + late materialization
 */
 
 fn main() -> Result<(), EngineError> {
@@ -44,12 +49,17 @@ fn main() -> Result<(), EngineError> {
     println!("session={session:#?}");
 
     // Build and execute query
+    // let sql = "\
+    //     SELECT c_custkey, c_name FROM customer \
+    //     WHERE c_custkey <= 37500 \
+    //     AND c_nationkey > 5 \
+    //     LIMIT 5; \
+    // ";
     let sql = "\
-        SELECT c_custkey, c_name FROM customer \
-        WHERE c_custkey <= 37500 \
-        AND c_nationkey > 5 \
+        SELECT c_name FROM customer \
+        WHERE c_custkey <= 40000 \
         LIMIT 5; \
-    ";
+    ";    
     let results = session.execute(sql)?; // mock api method
 
     println!("results={results:#?}");
