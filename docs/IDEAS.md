@@ -1,11 +1,6 @@
 # Ideas: what this engine is and why
 
 
-My ideas:
-- Seems unlikely that data pages inside single chunk have different encodings, even though it's possible. Optimistically assume same encoding and fail if wrong.
-
-
-
 This file is what the engine is trying to be and the ideas it is built on. `PARQUET.md` covers the file format. `BENCHMARKING.md` covers how performance is measured.
 
 ## The goal
