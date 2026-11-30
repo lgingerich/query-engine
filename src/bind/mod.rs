@@ -5,10 +5,16 @@ use crate::query::{CompareOp, Literal, Projection, Query};
 use crate::types::{DataType, Field, Schema};
 use crate::utils::{parse_date, parse_decimal};
 
+/// Index of a column in the table schema, which is also its Parquet leaf column
+/// index. A distinct type so it cannot be confused with a position in a decoded
+/// batch or in the output schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableCol(pub(crate) usize);
+
 #[derive(Debug)]
 pub(crate) struct BoundQuery {
-    /// Table column indices to return, in output order. `SELECT *` is `0..n`
-    pub(crate) projection: Vec<usize>,
+    /// Table columns to return, in output order. `SELECT *` is `0..n`
+    pub(crate) projection: Vec<TableCol>,
     /// `WHERE` filters, AND-ed, with columns resolved and values typed
     pub(crate) filters: Vec<BoundFilter>,
     /// `LIMIT n`
@@ -19,8 +25,8 @@ pub(crate) struct BoundQuery {
 
 #[derive(Debug)]
 pub(crate) struct BoundFilter {
-    /// Index into the table schema
-    pub(crate) column: usize,
+    /// Column the filter tests
+    pub(crate) column: TableCol,
     /// Comparison
     pub(crate) op: CompareOp,
     /// Literal converted to the column's type
@@ -41,14 +47,14 @@ pub(crate) enum ScalarValue {
 pub(crate) fn bind(query: Query, schema: &Schema) -> Result<BoundQuery, BindError> {
     // Projection
     let projection = match query.projection {
-        Projection::All => (0..schema.fields().len()).collect(),
+        Projection::All => (0..schema.fields().len()).map(TableCol).collect(),
         Projection::Columns(names) => {
             let mut indices = Vec::with_capacity(names.len());
             for name in names {
                 let Some(i) = schema.index_of(&name) else {
                     return Err(BindError::ColumnNotFound(name));
                 };
-                indices.push(i);
+                indices.push(TableCol(i));
             }
             indices
         }
@@ -63,13 +69,17 @@ pub(crate) fn bind(query: Query, schema: &Schema) -> Result<BoundQuery, BindErro
         let field = &schema.fields()[column];
         let op = filter.op;
         let value = bind_literal(field, filter.value)?;
-        filters.push(BoundFilter { column, op, value });
+        filters.push(BoundFilter {
+            column: TableCol(column),
+            op,
+            value,
+        });
     }
 
     let output_schema = Schema::new(
         projection
             .iter()
-            .map(|&i| schema.fields()[i].clone())
+            .map(|&TableCol(i)| schema.fields()[i].clone())
             .collect(),
     );
 

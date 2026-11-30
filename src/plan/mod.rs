@@ -4,6 +4,7 @@ use crate::ParquetSource;
 use crate::bind::BoundFilter;
 use crate::bind::BoundQuery;
 use crate::bind::ScalarValue;
+use crate::bind::TableCol;
 use crate::plan::errors::PlanError;
 use crate::query::CompareOp;
 use parquet::file::metadata::RowGroupMetaData;
@@ -33,12 +34,21 @@ Complex filters such as `upper(city) = 'AUSTIN'` or `age > other_col` can't be p
 
 */
 
+/// Position of a column in a decoded batch, i.e. an index into `ScanPlan.read_columns`.
+/// A distinct type so it cannot be confused with a `TableCol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadCol(pub(crate) usize);
+
 #[derive(Debug)]
 pub(crate) struct ScanPlan {
     /// Projection, residual filters, limit, and output schema from bind.
     query: BoundQuery,
-    /// Table column indexes to decode: the projection, plus any filter column it does not already include.
-    read_columns: Vec<usize>,
+    /// Table columns to decode, filter columns first, then projection columns not already included.
+    read_columns: Vec<TableCol>,
+    /// Decoded column each of `query.filters` tests, in the same order.
+    filter_columns: Vec<ReadCol>,
+    /// Decoded column for each output column, in output order.
+    projection: Vec<ReadCol>,
     /// Row groups that survived footer and bloom-filter pruning, in file order.
     row_groups: Vec<PlannedRowGroup>,
 }
@@ -55,72 +65,110 @@ pub(crate) struct PlannedRowGroup {
 pub(crate) struct RowRange {
     start: u64,
     end: u64,
+    /// Indices into `ScanPlan.query.filters` that still require row-level evaluation.
+    /// Empty means every row in `[start, end)` is guaranteed to pass all filters.
+    // residual_filters: Vec<usize>,
 }
 
 pub(crate) fn plan(bound_query: BoundQuery, source: &ParquetSource) -> Result<ScanPlan, PlanError> {
-    let mut read_columns = Vec::with_capacity(bound_query.filters.len() + bound_query.projection.len());
+    // TODO: Combine multiple filters on same column so that we're only checking pruning over a single complete range
+    // TODO: If a row group's [min, max] is fully contained in a filter's range AND it has no NULLs (null_count == 0 or column is non-nullable), drop that filter from this row group's residual_filters.
+    // TODO: Handle short circuit when query has LIMIT but does not include ORDER BY
+    // TODO: Support page index pruning
+    // TODO: Re-order cheaper/more-selective filter columns first
+
+    // Short circuit on "LIMIT 0" query
+    if bound_query.limit == Some(0) {
+        return Ok(ScanPlan {
+            query: bound_query,
+            read_columns: Vec::new(),
+            filter_columns: Vec::new(),
+            projection: Vec::new(),
+            row_groups: Vec::new(),
+        });
+    }
+
+    let mut read_columns =
+        Vec::with_capacity(bound_query.filters.len() + bound_query.projection.len());
     // Put column indexes from predicate (row) filters into `read_columns` before projection (column) filters
     // Projection pushdown can only throw away columns after predicate pushdown so we want to do predicate filtering first
-    for filter in &bound_query.filters {
-        if !read_columns.contains(&filter.column) {
-            read_columns.push(filter.column);
-        }
-    }
-    for &column in &bound_query.projection {
-        if !read_columns.contains(&column) {
-            read_columns.push(column);
-        }
-    }
+    let filter_columns = bound_query
+        .filters
+        .iter()
+        .map(|filter| read_col(&mut read_columns, filter.column))
+        .collect();
+    let projection = bound_query
+        .projection
+        .iter()
+        .map(|&column| read_col(&mut read_columns, column))
+        .collect();
 
     let metadata = source.metadata();
     let mut row_groups = Vec::with_capacity(metadata.num_row_groups());
+    // TODO: `.all()` is only correct for AND. Need `.any()` when we have OR in WHERE filters.
     for (index, row_group) in metadata.row_groups().iter().enumerate() {
-        // skip row group if filters can't match
-        if !bound_query
-            .filters
-            .iter()
-            .all(|filter| row_group_may_match(row_group, filter))
-        {
-            continue;
-        }
-
-        let num_rows = row_group.num_rows();
-        let end = match u64::try_from(num_rows) {
+        let raw_num_rows = row_group.num_rows();
+        let num_rows = match u64::try_from(raw_num_rows) {
             Ok(0) => continue, // empty row group, nothing to read
-            Ok(end) => end,
+            Ok(n) => n,
             Err(_) => {
                 return Err(PlanError::InvalidRowCount {
                     row_group: index,
-                    num_rows,
+                    num_rows: raw_num_rows,
                 });
             }
         };
 
+        // skip row group if filters can't match
+        if !bound_query
+            .filters
+            .iter()
+            .all(|filter| row_group_may_match(row_group, num_rows, filter))
+        {
+            continue;
+        }
+
         // row ranges are relative to each row group, therefore start is always 0
         row_groups.push(PlannedRowGroup {
             index,
-            rows: vec![RowRange { start: 0, end }],
+            rows: vec![RowRange {
+                start: 0,
+                end: num_rows,
+            }],
         });
     }
 
     Ok(ScanPlan {
         query: bound_query,
         read_columns,
+        filter_columns,
+        projection,
         row_groups,
     })
 }
 
+/// Position of `column` in `read_columns`, appending it if it is not there yet.
+/// Linear search: fine for the handful of columns a query reads; switch to a
+/// `TableCol -> ReadCol` map if wide `SELECT *` planning shows up in profiles.
+fn read_col(read_columns: &mut Vec<TableCol>, column: TableCol) -> ReadCol {
+    let position = read_columns
+        .iter()
+        .position(|&c| c == column)
+        .unwrap_or_else(|| {
+            read_columns.push(column);
+            read_columns.len() - 1
+        });
+    ReadCol(position)
+}
+
 /// Whether footer stats leave any chance that `filter` matches a row in this
 /// row group. Errs toward `true`: missing stats or an unhandled type keep it
-fn row_group_may_match(row_group: &RowGroupMetaData, filter: &BoundFilter) -> bool {
-    let Some(stats) = row_group.column(filter.column).statistics() else {
+fn row_group_may_match(row_group: &RowGroupMetaData, num_rows: u64, filter: &BoundFilter) -> bool {
+    let Some(stats) = row_group.column(filter.column.0).statistics() else {
         return true;
     };
     // All nulls: no comparison is ever true
-    if stats
-        .null_count_opt()
-        .is_some_and(|nulls| u64::try_from(row_group.num_rows()) == Ok(nulls))
-    {
+    if stats.null_count_opt() == Some(num_rows) {
         return false;
     }
     // Truncated bounds still bound the values, except for `<>`, which needs exact min == max

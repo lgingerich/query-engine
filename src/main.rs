@@ -59,7 +59,7 @@ fn main() -> Result<(), EngineError> {
         SELECT c_name FROM customer \
         WHERE c_custkey <= 40000 \
         LIMIT 5; \
-    ";    
+    ";
     let results = session.execute(sql)?; // mock api method
 
     println!("results={results:#?}");
